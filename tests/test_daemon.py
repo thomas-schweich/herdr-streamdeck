@@ -17,6 +17,7 @@ from herdr_streamdeck.daemon import (
     STATUS_COLORS,
     STRUCTURAL_EVENTS,
     SUBSCRIPTIONS,
+    WRITE_FAILURE_LOG_SECONDS,
     DeckController,
     ReplyMenu,
     _iter_panes,
@@ -1397,3 +1398,78 @@ async def test_a_reorder_rebuilds_the_columns() -> None:
     )
 
     assert controller._restructure is True
+
+
+# -------------------------------------------------------------- failing writes
+
+
+class UnwritableSurface(NullSurface):
+    """Fails every write in a way that is not a disconnect, until told to stop."""
+
+    failing = False
+
+    def write(self, index: int, frames: KeyFrames, level_index: int) -> None:
+        if self.failing:
+            raise OSError("no space left on device")
+        super().write(index, frames, level_index)
+
+
+async def failing_deck() -> tuple[DeckController, UnwritableSurface]:
+    snapshot: JSONObject = {"panes": [pane_record("w1:p1")]}
+    surface = UnwritableSurface(key_count_=15, key_layout_=(3, 5))
+    controller = DeckController(StubClient(snapshot), surface)
+    await controller.prime()
+    controller._shown.clear()
+    surface.failing = True
+    return controller, surface
+
+
+def write_failures(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "could not write key" in r.message]
+
+
+async def test_a_write_that_keeps_failing_is_not_logged_every_frame(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    controller, _ = await failing_deck()
+
+    for frame in range(100):
+        controller.tick(1000.0 + frame / 30)
+
+    said = write_failures(caplog)
+    assert len(said) == 1, "15 keys failing 100 times is one problem, not 1500"
+    assert said[0].exc_info, "the one report must still say why"
+
+
+async def test_a_persistent_write_failure_is_reported_again_with_a_count(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    controller, _ = await failing_deck()
+
+    controller.tick(1000.0)
+    controller.tick(1000.0 + WRITE_FAILURE_LOG_SECONDS)
+
+    said = write_failures(caplog)
+    assert len(said) == 2
+    assert "14 more failed" in said[1].message
+
+
+async def test_a_failure_that_comes_and_goes_is_still_limited(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    controller, surface = await failing_deck()
+
+    for frame in range(100):
+        surface.failing = frame % 2 == 0
+        controller._shown.clear()
+        controller.tick(1000.0 + frame / 30)
+
+    assert len(write_failures(caplog)) == 1
+
+
+async def test_failing_writes_are_retried_until_they_land() -> None:
+    controller, surface = await failing_deck()
+
+    assert controller.tick(1000.0) == 0
+    surface.failing = False
+    assert controller.tick(1000.1) == 15
