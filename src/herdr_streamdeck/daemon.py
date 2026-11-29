@@ -59,6 +59,10 @@ from .summary import build as build_summariser
 
 logger = logging.getLogger("herdr_streamdeck")
 
+# A write that keeps failing is retried on every animation frame, so reporting
+# each attempt writes a traceback per key per frame for as long as it lasts.
+WRITE_FAILURE_LOG_SECONDS = 60.0
+
 # Events that can change *which* pane sits where, as opposed to merely
 # restyling one. These trigger a re-read of herdr's ordering, since neither
 # workspace order nor split-tree order can be derived from a pane record.
@@ -309,6 +313,10 @@ class DeckController:
         # One clock for the whole deck: phase must not depend on when a pane
         # started working, or keys pulse out of step with each other.
         self._epoch = 0.0
+        # When a failed write was last reported, and how many went unreported
+        # since. Shared by every key: one broken surface fails all of them.
+        self._write_failure_logged_at: float | None = None
+        self._write_failures_unlogged = 0
         # The reply menu, once a key has been held long enough to open it. It
         # stays until dismissed -- there is no timeout to race.
         self._menu: ReplyMenu | None = None
@@ -444,11 +452,26 @@ class DeckController:
                 self._note_disconnect()
                 return writes
             except Exception:
-                logger.warning("could not write key %d", index, exc_info=True)
+                self._report_write_failure(index, now)
                 continue
             self._shown[index] = level
             writes += 1
         return writes
+
+    def _report_write_failure(self, index: int, now: float) -> None:
+        """Log the exception being handled, unless one was logged recently."""
+        last = self._write_failure_logged_at
+        if last is not None and now - last < WRITE_FAILURE_LOG_SECONDS:
+            self._write_failures_unlogged += 1
+            return
+        logger.warning(
+            "could not write key %d (%d more failed since the last report)",
+            index,
+            self._write_failures_unlogged,
+            exc_info=True,
+        )
+        self._write_failure_logged_at = now
+        self._write_failures_unlogged = 0
 
     # ---------------------------------------------------------------- summaries
 
